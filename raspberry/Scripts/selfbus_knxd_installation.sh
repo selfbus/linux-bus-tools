@@ -43,10 +43,13 @@
 #                      knxd bedienen (Start, Stopp, Autostart, Log),
 #                      Konfiguration ändern mit Übernahme und Restart,
 #                      Neustart-Hinweis nur nach tatsächlicher UART-Änderung.
+# 2026-12-07    v3.01: KNXD_OPTS robuster zerlegen: Werte mit "-" nie als Argument nehmen,
+#                      Treiber ohne -b erkennen, Werte von -f/-t erhalten (stehen vor -b),
+#                      Korrekturen anzeigen, Konfiguration vor dem Schreiben prüfen.
 
 set -Eeuo pipefail
 
-VERSION="3.00"
+VERSION="3.01"
 TITLE="Selfbus knxd-Setup v${VERSION}"
 LOG="/var/log/selfbus-knxd-setup.log"
 STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -71,7 +74,10 @@ ADDR="1.1.250"
 CLIENTS="1.1.251:8"
 ROUTING=0
 TRACE=0
+TRACE_ARGS=""
 EXTRA=""
+PARSE_HAVE_B=0
+PARSE_WARN=""
 DO_UPGRADE=1
 SET_TZ=1
 TZ_NAME="Europe/Berlin"
@@ -269,14 +275,14 @@ menu_reboot() {
 # Baut KNXD_OPTS aus den Einzelwerten.
 # -D Discovery, -T Tunneling, -S KNXnet/IP-Server, -R Routing (Multicast).
 # -u/-i nicht setzen: das erledigen knxd.socket und knxd-net.socket.
-# Weitere Optionen (EXTRA) stehen vor -b, weil Filter wie -B für das folgende -b gelten.
+# Weitere Optionen (EXTRA) und die Log-Optionen (-f/-t) stehen direkt vor -b,
+# weil knxd sie auf das folgende -b anwendet (Filter wie -B, Trace der Schnittstelle).
 knxd_opts() {
-    local s=""
-    if [ "$TRACE" -eq 1 ]; then s="${TRACE_OPTS} "; fi
-    s+="-e ${ADDR} -E ${CLIENTS} -D -T"
+    local s="-e ${ADDR} -E ${CLIENTS} -D -T"
     if [ "$ROUTING" -eq 1 ]; then s+=" -R"; fi
     s+=" -S"
     if [ -n "$EXTRA" ]; then s+=" ${EXTRA}"; fi
+    if [ "$TRACE" -eq 1 ]; then s+=" ${TRACE_ARGS:-$TRACE_OPTS}"; fi
     s+=" -b ${DRIVER}:${DEVICE}"
     printf '%s' "$s"
 }
@@ -296,29 +302,45 @@ set_layer2() {
     fi
 }
 
+parse_warn() { PARSE_WARN+="\n - $1"; }
+
 # Zerlegt einen KNXD_OPTS-Text in die Einzelwerte. Unbekanntes landet in EXTRA.
+# Robust gegen Handeingaben: Ein Wert, der mit "-" beginnt, wird nie als Argument
+# der vorigen Option genommen (z. B. "-b -f 9 ... ft12:/dev/x"). Steht der Treiber
+# ohne -b in der Zeile, wird er erkannt. Was korrigiert wurde, steht in PARSE_WARN.
 parse_opts() {
-    local s="$1" tok i n
+    local s="$1" tok nxt i n drv_open=0
     local -a t=()
-    TRACE=0; ROUTING=0; EXTRA=""; PARSE_HAVE_B=0
+    TRACE=0; TRACE_ARGS=""; ROUTING=0; EXTRA=""; PARSE_HAVE_B=0; PARSE_WARN=""
     read -r -a t <<<"$s" || true
     n="${#t[@]}"
     i=0
     while [ "$i" -lt "$n" ]; do
         tok="${t[$i]}"
+        nxt="${t[$((i + 1))]:-}"
+        # nxt nur als Wert nehmen, wenn es keine Option ist
+        if [[ "$nxt" == -* ]]; then nxt=""; fi
         case "$tok" in
-            -e)               i=$((i + 1)); ADDR="${t[$i]:-$ADDR}" ;;
+            -e|-E|-b|--layer2|-f|-t)
+                if [ -n "$nxt" ]; then i=$((i + 1)); fi
+                case "$tok" in
+                    -e)  if [ -n "$nxt" ]; then ADDR="$nxt"; else parse_warn "nach -e fehlt die Adresse, bisheriger Wert bleibt"; fi ;;
+                    -E)  if [ -n "$nxt" ]; then CLIENTS="$nxt"; else parse_warn "nach -E fehlt der Adressbereich, bisheriger Wert bleibt"; fi ;;
+                    -b|--layer2)
+                         if [ -n "$nxt" ]; then set_layer2 "$nxt"
+                         else drv_open=1; parse_warn "nach -b fehlt der Treiber"; fi ;;
+                    -f|-t)
+                         if [ -n "$nxt" ]; then TRACE_ARGS+=" ${tok} ${nxt}"
+                         else parse_warn "nach ${tok} fehlt der Wert (entfernt)"; fi ;;
+                esac
+                ;;
             -e*)              ADDR="${tok#-e}" ;;
             --eibaddr=*)      ADDR="${tok#*=}" ;;
-            -E)               i=$((i + 1)); CLIENTS="${t[$i]:-$CLIENTS}" ;;
             -E*)              CLIENTS="${tok#-E}" ;;
             --client-addrs=*) CLIENTS="${tok#*=}" ;;
-            -b|--layer2)      i=$((i + 1)); set_layer2 "${t[$i]:-}" ;;
             -b*)              set_layer2 "${tok#-b}" ;;
             --layer2=*)       set_layer2 "${tok#*=}" ;;
-            -f|-t)            i=$((i + 1)); TRACE=1 ;;
-            -f*|-t*)          TRACE=1 ;;
-            --trace=*|--error=*) TRACE=1 ;;
+            -f*|-t*|--trace=*|--error=*) TRACE_ARGS+=" ${tok}" ;;
             --Routing)        ROUTING=1 ;;
             --Discovery|--Tunnelling|--Server) ;;
             -[DTRS]*)
@@ -328,17 +350,58 @@ parse_opts() {
                     EXTRA+=" ${tok}"
                 fi
                 ;;
-            *)                EXTRA+=" ${tok}" ;;
+            *)
+                # Treiber ohne (wirksames) -b, z. B. "ft12cemi:/dev/ttyKNX1"
+                if [ "$PARSE_HAVE_B" -eq 0 ] && { [ "$drv_open" -eq 1 ] || { [[ "$tok" == *:* ]] && is_our_driver "${tok%%:*}"; }; }; then
+                    set_layer2 "$tok"
+                    if [ "$drv_open" -eq 1 ]; then
+                        parse_warn "Treiber \"${tok}\" stand nicht direkt hinter -b"
+                    else
+                        parse_warn "Treiber \"${tok}\" stand ohne -b in der Zeile"
+                    fi
+                    drv_open=0
+                else
+                    EXTRA+=" ${tok}"
+                fi
+                ;;
         esac
         i=$((i + 1))
     done
     EXTRA="$(trim "$EXTRA")"
+    TRACE_ARGS="$(trim "$TRACE_ARGS")"
+    if [ -n "$TRACE_ARGS" ]; then TRACE=1; fi
+    if [ "$PARSE_HAVE_B" -eq 0 ]; then
+        parse_warn "kein Treiber (-b) gefunden, bisheriger Wert bleibt"
+    fi
+}
+
+# Prüft die Einzelwerte vor dem Schreiben. Gibt Fehler zeilenweise aus; leer = in Ordnung.
+config_errors() {
+    local opts
+    opts="$(knxd_opts)"
+    if [ -z "$DRIVER" ]; then printf ' - kein Treiber gesetzt\n'; fi
+    if is_our_driver "$DRIVER" && [ -z "$DEVICE" ]; then printf ' - kein Gerät für %s gesetzt\n' "$DRIVER"; fi
+    if ! valid_addr "$ADDR"; then printf ' - knxd-Adresse "%s" ungültig\n' "$ADDR"; fi
+    if ! valid_clients "$CLIENTS"; then printf ' - Client-Adressen "%s" ungültig\n' "$CLIENTS"; fi
+    if [[ "$opts" == *[\"\'\\\$\`]* ]]; then printf ' - Anführungszeichen, \\, $ und ` sind nicht erlaubt\n'; fi
+    if [[ " ${EXTRA} " =~ \ -(u|i|-listen-local|-listen-tcp)(\ |=) ]]; then
+        printf ' - -u/-i nicht eintragen, das machen die systemd-Sockets\n'
+    fi
+    return 0
+}
+
+# Zeigt PARSE_WARN, falls vorhanden; Rückgabe 0 immer
+show_parse_warn() {
+    local was="$1"
+    [ -n "$PARSE_WARN" ] || return 0
+    wt --title "Eingabe korrigiert" --msgbox "${was} war nicht ganz korrekt:${PARSE_WARN}\n\nSo wird sie verstanden:\n$(knxd_opts)\n\nBitte prüfen; geschrieben wird erst mit \"Übernehmen\"." 18 "$WT_W" || true
 }
 
 # KNXD_OPTS aus /etc/knxd.conf (leer, wenn nicht vorhanden)
 read_conf_opts() {
     [ -f "$KNXD_CONF" ] || return 0
-    grep '^KNXD_OPTS=' "$KNXD_CONF" | tail -n 1 | sed -E 's/^KNXD_OPTS=//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/' || true
+    grep -E '^[[:space:]]*KNXD_OPTS=' "$KNXD_CONF" | tail -n 1 \
+        | sed -E 's/[[:space:]]+(#.*)?$//; s/^[[:space:]]*KNXD_OPTS=//; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/' || true
 }
 
 is_our_driver() {
@@ -349,17 +412,17 @@ is_our_driver() {
 # Werte aus knxd.conf übernehmen, aber nur, wenn sie schon für einen HAT eingerichtet ist
 # (nicht die Paketvorgabe "-b ip:"). Rückgabe 0 = übernommen.
 prefill_from_conf() {
-    local cur sv_drv sv_dev sv_addr sv_cli sv_r sv_t sv_x
+    local cur sv_drv sv_dev sv_addr sv_cli sv_r sv_t sv_ta sv_x
     cur="$(read_conf_opts)"
     [ -n "$cur" ] || return 1
     sv_drv="$DRIVER"; sv_dev="$DEVICE"; sv_addr="$ADDR"; sv_cli="$CLIENTS"
-    sv_r="$ROUTING"; sv_t="$TRACE"; sv_x="$EXTRA"
+    sv_r="$ROUTING"; sv_t="$TRACE"; sv_ta="$TRACE_ARGS"; sv_x="$EXTRA"
     parse_opts "$cur"
     if is_our_driver "$DRIVER"; then
         return 0
     fi
     DRIVER="$sv_drv"; DEVICE="$sv_dev"; ADDR="$sv_addr"; CLIENTS="$sv_cli"
-    ROUTING="$sv_r"; TRACE="$sv_t"; EXTRA="$sv_x"
+    ROUTING="$sv_r"; TRACE="$sv_t"; TRACE_ARGS="$sv_ta"; EXTRA="$sv_x"; PARSE_WARN=""
     return 1
 }
 
@@ -643,7 +706,7 @@ write_knxd_conf() {
     new="$(mktemp_tracked)"
     if [ -f "$KNXD_CONF" ]; then
         awk -v o="KNXD_OPTS=\"${opts}\"" '
-            /^KNXD_OPTS=/ { if (!done) { print o; done=1 }; next }
+            /^[[:space:]]*KNXD_OPTS=/ { if (!done) { print o; done=1 }; next }
             { print }
             END { if (!done) print o }
         ' "$KNXD_CONF" >"$new"
@@ -777,7 +840,8 @@ knxd_menu() {
 
 choose_driver() {
     local v extra=()
-    if ! is_our_driver "$DRIVER"; then
+    # Fremden Treiber als eigene Zeile anbieten; nie mit "-" am Anfang (whiptail hielte ihn für eine Option)
+    if [ -n "$DRIVER" ] && [[ "$DRIVER" != -* ]] && ! is_our_driver "$DRIVER"; then
         extra=("$DRIVER" "aktueller Eintrag" "ON")
     fi
     v="$(wt --title "Schnittstelle" --radiolist "Welcher HAT steckt auf dem Pi?" "$WT_H" "$WT_W" 4 \
@@ -824,7 +888,12 @@ Für die ETS reicht Tunneling (ohne -R).\n\nRouting einschalten?" 15 "$WT_W"
 
 # Neue Konfiguration schreiben und knxd neu starten (bzw. auf Wunsch starten)
 apply_config() {
-    local act
+    local act err
+    err="$(config_errors)"
+    if [ -n "$err" ]; then
+        wt --title "Nicht übernommen" --msgbox "Die Konfiguration ist so nicht verwendbar:\n${err}\n\nBitte korrigieren." 14 "$WT_W" || true
+        return 1
+    fi
     if [ ! -e "$DEVICE" ] && ! reboot_needed; then
         wt --title "Übernehmen" --defaultno --yesno "${DEVICE} existiert nicht.\nknxd wird damit nicht starten.\n\nTrotzdem übernehmen?" 11 64 || return 1
     fi
@@ -847,7 +916,7 @@ apply_config() {
 }
 
 config_menu() {
-    local orig cur c v note=""
+    local orig norm cur c v note=""
     if ! knxd_installed; then
         wt --title "Konfiguration ändern" --msgbox "knxd ist noch nicht installiert. Bitte zuerst die Komplettinstallation ausführen." 9 70 || true
         return 0
@@ -857,21 +926,29 @@ config_menu() {
         wt --title "Konfiguration ändern" --msgbox "KNXD_OPTS verweist auf eine ini-Datei (${orig}).\nDieses Menü bearbeitet nur Kommandozeilen-Optionen." 10 74 || true
         return 0
     fi
+    wt_size
     parse_opts "$orig"
-    if ! is_our_driver "$DRIVER"; then
-        note="\nHinweis: Treiber \"${DRIVER}\" ist nicht für den HAT (z. B. Paketvorgabe ip:)."
+    norm="$(knxd_opts)"
+    if [ -n "$PARSE_WARN" ]; then
+        show_parse_warn "Die gespeicherte Zeile in ${KNXD_CONF}"
+        note="\nGespeicherte Zeile war fehlerhaft; \"Übernehmen\" schreibt die korrigierte."
+    elif [ "$norm" != "$orig" ]; then
+        note="\n\"Übernehmen\" schreibt die Optionen in der Standard-Reihenfolge."
+    fi
+    if [ -n "$DRIVER" ] && ! is_our_driver "$DRIVER"; then
+        note+="\nHinweis: Treiber \"${DRIVER}\" ist nicht für den HAT (z. B. Paketvorgabe ip:)."
     fi
     while :; do
         cur="$(knxd_opts)"
         wt_size
         c="$(wt --title "Konfiguration ändern" --cancel-button "Zurück" --menu \
             "Gespeichert: ${orig:-(nichts)}\nNeu:         ${cur}${note}" "$WT_H" "$WT_W" "$WT_L" \
-            "1" "Schnittstelle:      ${DRIVER}" \
-            "2" "Gerät:              ${DEVICE}" \
+            "1" "Schnittstelle:      ${DRIVER:-(fehlt)}" \
+            "2" "Gerät:              ${DEVICE:-(fehlt)}" \
             "3" "knxd-Adresse:       ${ADDR}" \
             "4" "Client-Adressen:    ${CLIENTS}" \
             "5" "Routing (-R):       $(onoff "$ROUTING")" \
-            "6" "Ausführliches Log:  $(onoff "$TRACE")" \
+            "6" "Ausführliches Log:  $(onoff "$TRACE")$( [ "$TRACE" -eq 1 ] && printf ' (%s)' "${TRACE_ARGS:-$TRACE_OPTS}" )" \
             "7" "Weitere Optionen:   ${EXTRA:-(keine)}" \
             "8" "KNXD_OPTS direkt bearbeiten" \
             "9" "Übernehmen und knxd neu starten" \
@@ -884,18 +961,19 @@ config_menu() {
             5) if [ "$ROUTING" -eq 1 ]; then ROUTING=0
                elif confirm_routing; then ROUTING=1; fi ;;
             6) if [ "$TRACE" -eq 1 ]; then TRACE=0; else TRACE=1; fi ;;
-            7) if v="$(wt_input "Weitere Optionen" "Zusätzliche knxd-Optionen, die vor -b stehen (z. B. Filter wie \"-B single\").\nLeer lassen für keine." "$EXTRA" 12)"; then
+            7) if v="$(wt_input "Weitere Optionen" "Zusätzliche knxd-Optionen, die vor -b stehen (z. B. Filter wie \"-B single\").\nKein -b, -e, -E, -f, -t hier; dafür gibt es eigene Punkte. Leer lassen für keine." "$EXTRA" 13)"; then
                    EXTRA="$v"
                fi ;;
             8) if v="$(wt_input "KNXD_OPTS" "Ganze Zeile bearbeiten. Sie wird danach wieder in die Einzelwerte zerlegt;\n-D -T -S werden immer gesetzt, -u und -i bitte nicht eintragen (systemd-Sockets)." "$cur")"; then
                    parse_opts "$v"
+                   show_parse_warn "Die Eingabe"
                fi ;;
             9) if [ "$cur" = "$orig" ]; then
                    wt --title "Übernehmen" --msgbox "Keine Änderung gegenüber der gespeicherten Konfiguration." 8 64 || true
                elif apply_config; then
                    return 0
                fi ;;
-            *) if [ "$cur" != "$orig" ]; then
+            *) if [ "$cur" != "$norm" ]; then
                    wt --title "Zurück" --defaultno --yesno "Die Änderungen sind noch nicht übernommen.\n\nVerwerfen?" 10 60 || continue
                fi
                return 0 ;;
@@ -1059,12 +1137,18 @@ Alle geänderten Dateien werden vorher gesichert.${vorbelegt}\n\n${hinweis}" "$W
     fi
 
     opts="$(knxd_opts)"
-    if v="$(wt_input "knxd-Optionen" "So wird KNXD_OPTS gesetzt. Bei Bedarf hier anpassen\n(z. B. \"${TRACE_OPTS}\" voranstellen für ausführliches Log).\n\n-u und -i nicht eintragen, das machen die systemd-Sockets." "$opts")"; then
+    if v="$(wt_input "knxd-Optionen" "So wird KNXD_OPTS gesetzt. Bei Bedarf hier anpassen\n(z. B. \"${TRACE_OPTS}\" vor -b für ausführliches Log).\n\n-u und -i nicht eintragen, das machen die systemd-Sockets." "$opts")"; then
         if [ -n "$v" ] && [ "$v" != "$opts" ]; then
             parse_opts "$v"
+            show_parse_warn "Die Eingabe"
         fi
     else
         wt --title "knxd-Optionen" --yesno "Eingabe abgebrochen.\n\nMit den vorgeschlagenen Optionen weitermachen?\n\n${opts}" 13 "$WT_W" || return 0
+    fi
+    v="$(config_errors)"
+    if [ -n "$v" ]; then
+        wt --title "Nicht verwendbar" --msgbox "Mit diesen knxd-Optionen geht es nicht weiter:\n${v}\n\nBitte den Assistenten neu starten und korrigieren." 15 "$WT_W" || true
+        return 0
     fi
 
     wt --title "Zusammenfassung" --yesno "Bitte prüfen:\n\n\
